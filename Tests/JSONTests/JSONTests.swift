@@ -51,7 +51,7 @@ extension Tree: JSONWritable {
     }
 }
 
-func read<T>(_ text: String, _ body: (inout JSONReader) -> T) -> T {
+@discardableResult func read<T>(_ text: String, _ body: (inout JSONReader) -> T) -> T {
     let bytes = Array(text.utf8)
     var json = JSONReader(bytes.span)
     return body(&json)
