@@ -73,6 +73,17 @@ func read<T>(_ text: String, _ body: (inout JSONReader) -> T) -> T {
     #expect(id == 7 && name == "?" && tags == ["x", "y"] && !isBroken)
 }
 
+@Test func `Variables keep their value if there is no other`() {
+    var a = "a", b = 1 as UInt8, c = 0.5, d = true, count = 0
+    read(#"["b",2,1.5,false,null,300,"x",0]"#) { json in
+        json.array {
+            switch count % 4 { case 0: $0.read(&a); case 1: $0.read(&b); case 2: $0.read(&c); default: $0.read(&d) }
+            count += 1
+        }
+    }
+    #expect(a == "b" && b == 2 && c == 1.5 && !d && count == 8)
+}
+
 @Test func `Numbers`() {
     #expect(read("9223372036854775807") { $0.integer() } == Int.max)
     #expect(read("-9223372036854775808") { $0.integer() } == Int.min)

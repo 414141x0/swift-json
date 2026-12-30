@@ -7,11 +7,11 @@ import JSON
 
 extension Person {
     init?(_ json: inout JSONReader) {
-        var id: UInt64?, name = "", tags: [String] = []
+        var id: UInt64?, name = "Nobody", tags: [String] = []
         json.object { key, json in
             switch key {
             case "id": id = json.integer()
-            case "name": name = json.string() ?? name
+            case "name": json.read(&name)      // Stays "Nobody" if it is null
             case "tags": tags = json.compactMap { $0.string() }
             default: break
             }

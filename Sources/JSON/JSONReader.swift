@@ -8,8 +8,8 @@ import SIMDKit
 /// var json = JSONReader(bytes.span)
 /// json.object { key, json in
 ///     switch key {
-///     case "name": name = json.string() ?? name
-///     case "followers": followers = json.integer() ?? 0
+///     case "name": json.read(&name)
+///     case "followers": json.read(&followers)
 ///     case "tags": tags = json.compactMap { $0.string() }
 ///     default: break
 ///     }
@@ -111,6 +111,15 @@ public struct JSONReader: ~Escapable {
     /// - Returns: Whether there is one here.
     @discardableResult
     public mutating func null() -> Bool { take("null") }
+
+    /// Takes a string into a variable. If there is none here, the variable stays as it is, and so has the value for what is missing from the start.
+    public mutating func read(_ value: inout String) { if let v = string() { value = v } }
+    /// The same for whole numbers.
+    public mutating func read<Number: FixedWidthInteger>(_ value: inout Number) { if let v = integer(Number.self) { value = v } }
+    /// The same for numbers.
+    public mutating func read(_ value: inout Double) { if let v = double() { value = v } }
+    /// The same for true and false.
+    public mutating func read(_ value: inout Bool) { if let v = bool() { value = v } }
 
     /// Goes past a value, whatever is in it. Inside of objects and arrays, only their ends are looked for.
     public mutating func skip() {
