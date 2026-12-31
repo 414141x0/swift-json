@@ -20,8 +20,8 @@ import SIMDKit
 ///
 /// JSON that ends early or isn't any sets ``isBroken``. What was read until then stays.
 public struct JSONReader: ~Escapable {
-    private let bytes: Span<UInt8>
-    private var at = 0
+    @usableFromInline let bytes: Span<UInt8>
+    @usableFromInline var at = 0
     private var depth = 0
     /// Whether something wasn't JSON. Nothing more is read then.
     public private(set) var isBroken = false
@@ -37,17 +37,20 @@ public struct JSONReader: ~Escapable {
 
     // MARK: What has others in it
 
-    /// Goes through the fields of an object.
+    /// Goes through the fields of an object. If `field` throws, that ends it, and the reader stays where it is then.
     /// - Returns: Whether there is one here.
     @discardableResult
-    public mutating func object(_ field: (JSONKey, inout JSONReader) -> Void) -> Bool {
+    public mutating func object<Problem: Error>(_ field: (JSONKey, inout JSONReader) throws(Problem) -> Void) throws(Problem) -> Bool {
         guard open(0x7B) else { return false }
         if !take(0x7D) {
             repeat {
                 guard let key = quoted(), take(0x3A) else { fail(); break }
                 _ = next()
                 let start = at
-                field(JSONKey(bytes: key.bytes, isEscaped: key.isEscaped), &self)
+                if key.isEscaped {
+                    let plain = Array(Self.string(key.bytes, isEscaped: true).utf8)
+                    try field(JSONKey(bytes: plain.span), &self)
+                } else { try field(JSONKey(bytes: key.bytes), &self) }
                 if at == start { skip() }
             } while take(0x2C)
             if !take(0x7D) { fail() }
@@ -59,13 +62,13 @@ public struct JSONReader: ~Escapable {
     /// Goes through the elements of an array.
     /// - Returns: Whether there is one here.
     @discardableResult
-    public mutating func array(_ element: (inout JSONReader) -> Void) -> Bool {
+    public mutating func array<Problem: Error>(_ element: (inout JSONReader) throws(Problem) -> Void) throws(Problem) -> Bool {
         guard open(0x5B) else { return false }
         if !take(0x5D) {
             repeat {
                 _ = next()
                 let start = at
-                element(&self)
+                try element(&self)
                 if at == start { skip() }
             } while take(0x2C)
             if !take(0x5D) { fail() }
@@ -75,9 +78,10 @@ public struct JSONReader: ~Escapable {
     }
 
     /// What `element` makes of the elements of an array, without those it makes nothing of. Empty if there is no array here.
-    public mutating func compactMap<Element>(_ element: (inout JSONReader) -> Element?) -> [Element] {
+    @inlinable
+    public mutating func compactMap<Element, Problem: Error>(_ element: (inout JSONReader) throws(Problem) -> Element?) throws(Problem) -> [Element] {
         var all: [Element] = []
-        array { if let one = element(&$0) { all.append(one) } }
+        try array { json throws(Problem) in if let one = try element(&json) { all.append(one) } }
         return all
     }
 
@@ -89,54 +93,89 @@ public struct JSONReader: ~Escapable {
         return Self.string(text.bytes, isEscaped: text.isEscaped)
     }
 
+    /// The bytes that a string has as Base64, with either kind of letters, or nil if it isn't that.
+    public mutating func base64() -> [UInt8]? {
+        let start = at
+        if next() == 0x22, let text = quoted() {
+            let bytes = text.isEscaped ? Base64.decode(Array(Self.string(text.bytes, isEscaped: true).utf8).span) : Base64.decode(text.bytes)
+            if let bytes { return bytes }
+            at = start
+        }
+        return nil
+    }
+
     /// A whole number that fits into `Number`, such as `Int` or `UInt64`. Also one in quotes, since that is how large ones are sent to JavaScript.
+    ///
+    /// It is exact, also if it is written as `3.0` or `12e2`: what isn't whole or doesn't fit is nil, and never another number near it.
+    @inlinable
     public mutating func integer<Number: FixedWidthInteger>(_ type: Number.Type = Number.self) -> Number? {
         let start = at
-        if let digits = number(), let value = Self.integer(digits, as: type) { return value }
+        if let (size, isNegative) = whole() {
+            if !isNegative { if let value = Number(exactly: size) { return value } }
+            else if let value = Number(exactly: 0 - Int128(size)) { return value }
+        } else if Number.bitWidth > 64, let value = large(type) { return value }
         at = start
         return nil
     }
+    /// One of more than 64 bits.
+    @inlinable
+    mutating func large<Number: FixedWidthInteger>(_ type: Number.Type) -> Number? {
+        guard let digits = numeral() else { return nil }
+        let isNegative = digits[0] == 0x2D
+        var value = Number.zero
+        for i in (isNegative ? 1 : 0)..<digits.count {
+            guard digits[i] &- 0x30 < 10 else { return nil }
+            let (tens, a) = value.multipliedReportingOverflow(by: 10), digit = Number(digits[i] &- 0x30)
+            let (sum, b) = isNegative ? tens.subtractingReportingOverflow(digit) : tens.addingReportingOverflow(digit)
+            guard !a, !b else { return nil }
+            value = sum
+        }
+        return value
+    }
 
-    /// A number, to the last digit. Also one in quotes.
+    /// The nearest number there is to what is written. Also one in quotes.
     public mutating func double() -> Double? {
         let start = at
-        if let digits = number(), let value = Self.double(digits) { return value }
+        if let number = decimal(), let value = number.double ?? Double(text(number)), value.isFinite { return value }
+        at = start
+        return nil
+    }
+    /// The same for `Float`. By way of ``double()`` it would be rounded twice, and sometimes be the second nearest.
+    public mutating func float() -> Float? {
+        let start = at
+        if let number = decimal(), let value = number.float ?? Float(text(number)), value.isFinite { return value }
         at = start
         return nil
     }
 
-    public mutating func bool() -> Bool? { take("true") ? true : take("false") ? false : nil }
+    public mutating func bool() -> Bool? {
+        guard let first = next() else { return nil }
+        if first == 0x74, take(0x6575_7274, at) { return true }
+        return first == 0x66 && take(0x6573_6C61, at &+ 1) ? false : nil
+    }
 
     /// Takes a `null`.
     /// - Returns: Whether there is one here.
     @discardableResult
-    public mutating func null() -> Bool { take("null") }
+    public mutating func null() -> Bool { next() == 0x6E && take(0x6C6C_756E, at) }
 
-    /// Takes a string into a variable. If there is none here, the variable stays as it is, and so has the value for what is missing from the start.
-    public mutating func read(_ value: inout String) { if let v = string() { value = v } }
-    /// The same for whole numbers.
-    public mutating func read<Number: FixedWidthInteger>(_ value: inout Number) { if let v = integer(Number.self) { value = v } }
-    /// The same for numbers.
-    public mutating func read(_ value: inout Double) { if let v = double() { value = v } }
-    /// The same for true and false.
-    public mutating func read(_ value: inout Bool) { if let v = bool() { value = v } }
+    /// Goes through values that stand one after another, such as one on each line.
+    ///
+    ///     json.values { if let entry = Entry(&$0) { log.append(entry) } }
+    public mutating func values<Problem: Error>(_ value: (inout JSONReader) throws(Problem) -> Void) throws(Problem) {
+        while next() != nil {
+            let start = at
+            try value(&self)
+            if at == start { skip() }
+        }
+    }
 
     /// Goes past a value, whatever is in it. Inside of objects and arrays, only their ends are looked for.
     public mutating func skip() {
         guard let first = next() else { return fail() }
         switch first {
         case 0x22: if quoted() == nil { fail() }
-        case 0x7B, 0x5B:
-            var open = 0
-            repeat {
-                guard let i = bytes.bytes.firstByte(from: at, where: { ($0 .== 0x22) .| (($0 | 0x20) .== 0x7B) .| (($0 | 0x20) .== 0x7D) }) else { return fail() }
-                at = i
-                switch bytes[i] {
-                case 0x22: if quoted() == nil { return fail() }
-                case 0x7B, 0x5B: open &+= 1; at &+= 1
-                default: open &-= 1; at &+= 1
-                }
-            } while open > 0
+        case 0x7B, 0x5B: if let end = Self.end(bytes.bytes, from: at) { at = end } else { fail() }
         default: if literal() == 0 { fail() }
         }
     }
@@ -152,19 +191,33 @@ public struct JSONReader: ~Escapable {
 
     // MARK: Bytes
 
+    /// Goes on where a copy of it has got to.
+    @usableFromInline
+    mutating func go(to copy: borrowing JSONReader) { at = copy.at; isBroken = copy.isBroken }
     private mutating func fail() { isBroken = true; at = bytes.count }
 
     /// The next byte that isn't space. Nothing is taken.
-    private mutating func next() -> UInt8? {
+    @inline(__always)
+    mutating func next() -> UInt8? {
+        if at < bytes.count, bytes[at] > 0x20 { return bytes[at] }
+        // Mostly the one after a colon.
+        if at &+ 1 < bytes.count, bytes[at] == 0x20, bytes[at &+ 1] > 0x20 { at &+= 1; return bytes[at] }
+        return afterSpace()
+    }
+    private mutating func afterSpace() -> UInt8? {
         while at < bytes.count {
             let byte = bytes[at]
-            if byte > 0x20 { return byte }
-            guard byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09 else { return byte }
-            at &+= 1
+            switch byte {
+            case 0x20, 0x09, 0x0D: at &+= 1
+            // What comes after a new line is often far to the right.
+            case 0x0A: at = find(from: at &+ 1) { ($0 .> 0x20) .| ($0 .< 0x20) } ?? bytes.count
+            default: return byte
+            }
         }
         return nil
     }
-    private mutating func take(_ byte: UInt8) -> Bool {
+    @inline(__always)
+    mutating func take(_ byte: UInt8) -> Bool {
         guard next() == byte else { return false }
         at &+= 1
         return true
@@ -174,17 +227,32 @@ public struct JSONReader: ~Escapable {
         depth &+= 1
         return true
     }
-    private mutating func take(_ word: String) -> Bool {
-        guard next() == word.utf8.first else { return false }
-        let start = at, end = start &+ literal()
-        if JSONKey(bytes: bytes.extracting(start..<end), isEscaped: false).isEqual(word) { return true }
-        at = start
-        return false
+    /// The first byte that passes a test and is probably near.
+    @inline(__always)
+    func find(from i: Int, _ test: (SIMD16<UInt8>) -> ByteMask) -> Int? {
+        guard i &+ 16 <= bytes.count else { return bytes.bytes.firstByte(from: i, where: test) }
+        let mask = test(bytes.bytes.load(fromByteOffset: i, as: SIMD16<UInt8>.self)), place = mask.first
+        return place < 16 ? i &+ place : bytes.bytes.firstByte(from: i &+ 16, where: test)
+    }
+    /// Goes past four letters, if they are there and nothing else follows.
+    private mutating func take(_ letters: UInt32, _ start: Int) -> Bool {
+        guard start &+ 4 <= bytes.count, bytes.bytes.load(fromByteOffset: start, as: UInt32.self) == letters, isEnd(start &+ 4) else { return false }
+        at = start &+ 4
+        return true
+    }
+    /// Whether a number or a word can end here.
+    @inline(__always)
+    private func isEnd(_ i: Int) -> Bool {
+        guard i < bytes.count else { return true }
+        return switch bytes[i] {
+        case ...0x20, 0x22, 0x2C, 0x3A, 0x5B, 0x5D, 0x7B, 0x7D: true
+        default: false
+        }
     }
     /// Goes past a number or a word, and says how long it is.
     private mutating func literal() -> Int {
         let start = at
-        while at < bytes.count, bytes[at] > 0x20, bytes[at] != 0x2C, bytes[at] | 0x20 != 0x7D, bytes[at] | 0x20 != 0x7B, bytes[at] != 0x3A, bytes[at] != 0x22 { at &+= 1 }
+        while !isEnd(at) { at &+= 1 }
         return at &- start
     }
 
@@ -199,15 +267,7 @@ public struct JSONReader: ~Escapable {
         guard take(0x22) else { return nil }
         let start = at
         var isEscaped = false
-        // Most are short.
-        for i in start..<min(start &+ 16, bytes.count) {
-            if bytes[i] == 0x22 {
-                at = i &+ 1
-                return Quoted(bytes.extracting(start..<i), false)
-            }
-            if bytes[i] == 0x5C { break }
-        }
-        while let i = bytes.bytes.firstByte(from: at, where: { ($0 .== 0x22) .| ($0 .== 0x5C) }) {
+        while let i = find(from: at, { ($0 .== 0x22) .| ($0 .== 0x5C) }) {
             if bytes[i] == 0x22 {
                 at = i &+ 1
                 return Quoted(bytes.extracting(start..<i), isEscaped)
@@ -220,96 +280,80 @@ public struct JSONReader: ~Escapable {
         return nil
     }
 
-    @_lifetime(copy self)
-    private mutating func number() -> Span<UInt8>? {
+    // MARK: Numbers
+
+    /// The next number as its digits say.
+    mutating func decimal() -> JSONDecimal? {
         guard let first = next() else { return nil }
-        if first == 0x22 { return quoted()?.bytes }
-        guard first == 0x2D || first &- 0x30 < 10 else { return nil }
+        if first == 0x22 {
+            guard let text = quoted()?.bytes, let number = JSONDecimal(text, from: 0), number.end == text.count else { return nil }
+            // Where it is in everything, for those who want to read it another way.
+            return number.moved(by: at &- 1 &- text.count)
+        }
+        guard let number = JSONDecimal(bytes, from: at), isEnd(number.end) else { return nil }
+        at = number.end
+        return number
+    }
+    private func text(_ number: JSONDecimal) -> String { Self.string(bytes.extracting(number.start..<number.end), isEscaped: false) }
+
+    /// The next number if it is a whole one with 64 bits at most.
+    @usableFromInline
+    mutating func whole() -> (size: UInt64, isNegative: Bool)? {
         let start = at
-        _ = literal()
-        return bytes.extracting(start..<at)
+        if let number = decimal(), let size = number.whole { return (size, number.isNegative) }
+        at = start
+        return nil
+    }
+    /// How the next number is written.
+    @_lifetime(copy self)
+    @usableFromInline
+    mutating func numeral() -> Span<UInt8>? {
+        guard let number = decimal() else { return nil }
+        return bytes.extracting(number.start..<number.end)
     }
 
-    // MARK: What the bytes say
-
-    private static func integer<Number: FixedWidthInteger>(_ digits: Span<UInt8>, as type: Number.Type) -> Number? {
-        let isNegative = digits.count > 0 && digits[0] == 0x2D
-        guard digits.count > (isNegative ? 1 : 0) else { return nil }
-        var value = Number.zero
-        for i in (isNegative ? 1 : 0)..<digits.count {
-            let digit = digits[i] &- 0x30
-            // Such as 3.0 or 1e3.
-            guard digit < 10 else { return double(digits).flatMap { Number(exactly: $0) } }
-            let (tens, a) = value.multipliedReportingOverflow(by: 10)
-            let (sum, b) = isNegative ? tens.subtractingReportingOverflow(Number(digit)) : tens.addingReportingOverflow(Number(digit))
-            guard !a, !b else { return nil }
-            value = sum
-        }
-        return value
-    }
-
-    private static func double(_ digits: Span<UInt8>) -> Double? {
-        // Up to 2^53 and 10^22 are exact, and so what comes of them is the nearest there is.
-        var i = 0, whole: UInt64 = 0, count = 0, after = 0, isNegative = false
-        if i < digits.count, digits[i] == 0x2D { isNegative = true; i = 1 }
-        let start = i
-        while i < digits.count, digits[i] &- 0x30 < 10 { whole = whole &* 10 &+ UInt64(digits[i] &- 0x30); count &+= 1; i &+= 1 }
-        guard i > start else { return nil }
-        if i < digits.count, digits[i] == 0x2E {
-            i &+= 1
-            let point = i
-            while i < digits.count, digits[i] &- 0x30 < 10 { whole = whole &* 10 &+ UInt64(digits[i] &- 0x30); count &+= 1; after &+= 1; i &+= 1 }
-            guard i > point else { return nil }
-        }
-        if i == digits.count, count <= 19, whole <= 1 &<< 53, after <= 22 {
-            let value = Double(whole) / tens[after]
-            return isNegative ? -value : value
-        }
-        if i < digits.count {
-            guard digits[i] | 0x20 == 0x65 else { return nil }
-            i &+= 1
-            if i < digits.count, digits[i] == 0x2B || digits[i] == 0x2D { i &+= 1 }
-            let power = i
-            while i < digits.count, digits[i] &- 0x30 < 10 { i &+= 1 }
-            guard i > power, i == digits.count else { return nil }
-        }
-        return Double(string(digits, isEscaped: false)).flatMap { $0.isFinite ? $0 : nil }
-    }
-    private static let tens: InlineArray<23, Double> = [1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+    // MARK: Text
 
     static func string(_ text: Span<UInt8>, isEscaped: Bool) -> String {
         guard isEscaped else {
             if let valid = try? UTF8Span(validating: text) { return String(copying: valid) }
             return String(decoding: [UInt8](capacity: text.count) { for i in text.indices { $0.append(text[i]) } }, as: UTF8.self)
         }
-        var out: [UInt8] = []
-        out.reserveCapacity(text.count)
+        // It gets shorter, but for escapes that aren't right: two bytes become the three of a "�".
+        return withTemporaryAllocation(of: UInt8.self, capacity: text.count &* 2) { out in
+            unescape(text, into: &out)
+            return string(out.span, isEscaped: false)
+        }
+    }
+    private static func unescape(_ text: Span<UInt8>, into out: inout OutputSpan<UInt8>) {
         var i = 0
         while i < text.count {
-            guard text[i] == 0x5C, i &+ 1 < text.count else { out.append(text[i]); i &+= 1; continue }
-            let kind = text[i &+ 1]
-            i &+= 2
-            switch kind {
+            let end = text.bytes.firstByte(from: i) { $0 .== 0x5C } ?? text.count
+            for k in i..<end { out.append(text[k]) }
+            i = end &+ 2
+            guard end &+ 1 < text.count else { break }
+            switch text[end &+ 1] {
             case 0x62: out.append(0x08)
             case 0x66: out.append(0x0C)
             case 0x6E: out.append(0x0A)
             case 0x72: out.append(0x0D)
             case 0x74: out.append(0x09)
             case 0x75:
-                guard var code = unit(text, i) else { out += "\u{FFFD}".utf8; continue }
-                i &+= 4
-                if code &>> 10 == 0x36, i &+ 1 < text.count, text[i] == 0x5C, text[i &+ 1] == 0x75, let low = unit(text, i &+ 2), low &>> 10 == 0x37 {
-                    code = 0x10000 &+ (code & 0x3FF) &<< 10 | (low & 0x3FF)
-                    i &+= 6
+                var code = unit(text, i)
+                if let high = code {
+                    i &+= 4
+                    if high &>> 10 == 0x36, i &+ 1 < text.count, text[i] == 0x5C, text[i &+ 1] == 0x75, let low = unit(text, i &+ 2), low &>> 10 == 0x37 {
+                        code = 0x10000 &+ (high & 0x3FF) &<< 10 | (low & 0x3FF)
+                        i &+= 6
+                    }
                 }
-                out += (Unicode.Scalar(code) ?? "\u{FFFD}").utf8
-            default: out.append(kind)
+                for byte in UTF8.encode(code.flatMap { Unicode.Scalar($0) } ?? "\u{FFFD}")! { out.append(byte) }
+            case let other: out.append(other)
             }
         }
-        return String(decoding: out, as: UTF8.self)
     }
     /// The four digits after \u.
-    private static func unit(_ text: Span<UInt8>, _ start: Int) -> UInt32? {
+    static func unit(_ text: Span<UInt8>, _ start: Int) -> UInt32? {
         guard start &+ 4 <= text.count else { return nil }
         var code: UInt32 = 0
         for i in start..<start &+ 4 {
@@ -323,24 +367,32 @@ public struct JSONReader: ~Escapable {
 
 /// The name of a field. `switch` compares it with strings, and makes none for that.
 public struct JSONKey: ~Escapable {
-    /// The name as it is in the JSON, and so in rare cases with escapes in it.
     public let bytes: Span<UInt8>
-    @usableFromInline let isEscaped: Bool
 
-    @_lifetime(copy bytes)
-    init(bytes: Span<UInt8>, isEscaped: Bool) { self.bytes = bytes; self.isEscaped = isEscaped }
+    @usableFromInline @_lifetime(copy bytes)
+    init(bytes: Span<UInt8>) { self.bytes = bytes }
 
-    public var string: String { JSONReader.string(bytes, isEscaped: isEscaped) }
+    public var string: String { JSONReader.string(bytes, isEscaped: false) }
 
-    @inlinable @inline(always)
-    func isEqual(_ name: String) -> Bool {
-        if isEscaped { return string == name }
-        guard name.utf8.count == bytes.count else { return false }
-        let name = name.utf8Span.span
-        for i in name.indices where name[i] != bytes[i] { return false }
+    // Most names have another length, which is known without looking at them.
+    @inlinable @inline(always) public static func == (key: borrowing JSONKey, name: String) -> Bool { name.utf8.count == key.bytes.count && key.isSame(as: name) }
+    @inlinable @inline(always) public static func ~= (name: String, key: borrowing JSONKey) -> Bool { key == name }
+
+    /// Compares it with a name of the same length.
+    @usableFromInline
+    func isSame(as name: String) -> Bool {
+        let a = bytes.bytes, b = name.utf8Span.span.bytes, count = a.byteCount
+        guard count >= 8 else {
+            for i in 0..<count where a.load(fromByteOffset: i, as: UInt8.self) != b.load(fromByteOffset: i, as: UInt8.self) { return false }
+            return true
+        }
+        // Eight at a time, and the last eight, whether some of them were there before or not.
+        var i = 0
+        while i < count {
+            let place = min(i, count &- 8)
+            if a.load(fromByteOffset: place, as: UInt64.self) != b.load(fromByteOffset: place, as: UInt64.self) { return false }
+            i &+= 8
+        }
         return true
     }
-
-    @inlinable public static func == (key: borrowing JSONKey, name: String) -> Bool { key.isEqual(name) }
-    @inlinable public static func ~= (name: String, key: borrowing JSONKey) -> Bool { key.isEqual(name) }
 }

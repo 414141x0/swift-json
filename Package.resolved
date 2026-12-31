@@ -1,13 +1,13 @@
 {
-  "originHash" : "7f7e6f2fdfb2a5f6e24ffc92d19177d8986473ba42e5648ae7ce56c78479255d",
+  "originHash" : "58e2227015d6602b11364587a01ea524835bff466e28d02c5ec90e5910c7c37e",
   "pins" : [
     {
       "identity" : "swift-simd",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/414141x0/swift-simd.git",
       "state" : {
-        "revision" : "6aadd0289f23a95ee81f46094db1b03241ce7a81",
-        "version" : "0.6.0"
+        "revision" : "5819d84902f884c21e898a0498385341e17af284",
+        "version" : "0.6.2"
       }
     }
   ],
