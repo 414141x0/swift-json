@@ -96,7 +96,7 @@ Inside of what is skipped, only the end is looked for, and control characters in
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-json.git", .upToNextMinor(from: "0.2.0"))
+.package(url: "https://github.com/414141x0/swift-json.git", .upToNextMinor(from: "0.2.1"))
 ```
 
 It uses [swift-simd](https://github.com/414141x0/swift-simd) to look through text 16 to 64 bytes at a time, and nothing else. `Tools/audit.sh` compiles it as Embedded Swift with strict memory safety. There is no `unsafe` in it.
