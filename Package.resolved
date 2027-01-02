@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/414141x0/swift-simd.git",
       "state" : {
-        "revision" : "5819d84902f884c21e898a0498385341e17af284",
-        "version" : "0.6.2"
+        "revision" : "e337c7545573ab626ee488223d027cf2d0797b7c",
+        "version" : "0.6.4"
       }
     }
   ],
